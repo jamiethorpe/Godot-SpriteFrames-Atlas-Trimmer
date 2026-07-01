@@ -9,7 +9,9 @@ class_name SFAtlasTrimmer
 ## Usage: SFAtlasTrimmer.new().trim_file("res://enemy_sprite_frames.tres")
 ## (in the editor, so the new atlas PNG can be re-imported).
 
-const MAX_DIM := 8192
+## Max page dimension; content past this spills to extra atlas pages. 8192 is safe on
+## every current target GPU (iOS Metal allows 16384).
+var max_dim := 8192
 
 ## A transparent border baked around every sprite so edge-sampling shaders (outline,
 ## drop shadow) read transparency at a frame's border instead of the neighbour.
@@ -21,9 +23,9 @@ var last_error := ""
 # --- pure planning (no disk I/O) — the algorithm, unit-testable ---------------------
 
 
-## Build the trimmed atlas Image + per-frame region/margin for `sf`. Returns:
-##   { ok, reason, atlas: Image, entries: Array, src_px: int, packed_px: int }
-## entries: [{ anim, idx, region: Rect2i, margin: Rect2i, duration: float, passthrough }]
+## Build the trimmed atlas page(s) + per-frame region/margin for `sf`. Returns:
+##   { ok, reason, atlases: Array[Image], entries: Array, src_px: int, packed_px: int }
+## entries: [{ anim, idx, region: Rect2i, margin: Rect2i, page: int, duration, passthrough }]
 func plan(sf: SpriteFrames) -> Dictionary:
 	for anim in sf.get_animation_names():
 		for i in sf.get_frame_count(anim):
@@ -59,15 +61,27 @@ func plan(sf: SpriteFrames) -> Dictionary:
 	for path in sources:
 		src_px += int((sources[path] as Image).get_width() * (sources[path] as Image).get_height())
 
-	var page := _shelf_pack(cells)
-	var atlas := Image.create(page.x, page.y, false, Image.FORMAT_RGBA8)
-	atlas.fill(Color(0, 0, 0, 0))
-	for c in cells:
-		atlas.blit_rect(
-			c.crop, Rect2i(Vector2i.ZERO, c.crop.get_size()), c.pos + Vector2i(c.gut, c.gut)
-		)
+	var page_count := _shelf_pack(cells)
+	var atlases: Array[Image] = []
+	var packed_px := 0
+	for pg in page_count:
+		var pw_max := 1
+		var ph_max := 1
+		for c in cells:
+			if c.page == pg:
+				pw_max = maxi(pw_max, c.pos.x + c.crop.get_width() + 2 * c.gut)
+				ph_max = maxi(ph_max, c.pos.y + c.crop.get_height() + 2 * c.gut)
+		var img := Image.create(pw_max, ph_max, false, Image.FORMAT_RGBA8)
+		img.fill(Color(0, 0, 0, 0))
+		for c in cells:
+			if c.page == pg:
+				img.blit_rect(
+					c.crop, Rect2i(Vector2i.ZERO, c.crop.get_size()), c.pos + Vector2i(c.gut, c.gut)
+				)
+		atlases.append(img)
+		packed_px += pw_max * ph_max
 
-	# resolve each frame's region + margin from its cell
+	# resolve each frame's region + margin (+ atlas page) from its cell
 	for e in entries:
 		if e.has("passthrough"):
 			continue
@@ -75,18 +89,17 @@ func plan(sf: SpriteFrames) -> Dictionary:
 		var pw: int = c.crop.get_width() + 2 * c.gut
 		var ph: int = c.crop.get_height() + 2 * c.gut
 		e["region"] = Rect2i(c.pos, Vector2i(pw, ph))
-		e["margin"] = Rect2i(
-			c.trim.x - c.gut, c.trim.y - c.gut, c.frame.x - pw, c.frame.y - ph
-		)
+		e["margin"] = Rect2i(c.trim.x - c.gut, c.trim.y - c.gut, c.frame.x - pw, c.frame.y - ph)
+		e["page"] = c.page
 		e.erase("cell")
 
 	return {
 		ok = true,
 		reason = "",
-		atlas = atlas,
+		atlases = atlases,
 		entries = entries,
 		src_px = src_px,
-		packed_px = page.x * page.y,
+		packed_px = packed_px,
 	}
 
 
@@ -105,36 +118,46 @@ func trim_file(sf_path: String) -> Dictionary:
 	if not p.ok:
 		return {ok = false, reason = p.reason}
 
-	var atlas_path := sf_path.get_basename() + "_trimmed_atlas.png"
-	var abs := ProjectSettings.globalize_path(atlas_path)
-	var err := (p.atlas as Image).save_png(abs)
-	if err != OK:
-		return {ok = false, reason = "save_png failed (%d) -> %s" % [err, atlas_path]}
+	var base := sf_path.get_basename()
+	var atlas_paths: Array[String] = []
+	for pg in (p.atlases as Array).size():
+		var apath := base + "_trimmed_atlas.png"
+		if pg > 0:
+			apath = base + "_trimmed_atlas_%d.png" % (pg + 1)
+		var err := (p.atlases[pg] as Image).save_png(ProjectSettings.globalize_path(apath))
+		if err != OK:
+			return {ok = false, reason = "save_png failed (%d) -> %s" % [err, apath]}
+		atlas_paths.append(apath)
 
 	if Engine.is_editor_hint():
 		var efs := EditorInterface.get_resource_filesystem()
-		efs.update_file(atlas_path)
-		efs.reimport_files([atlas_path])
-	# In the editor the re-imported (VRAM-compressed) atlas is referenced by path.
+		for apath in atlas_paths:
+			efs.update_file(apath)
+		efs.reimport_files(atlas_paths)
+
+	# In the editor the re-imported (VRAM-compressed) atlases are referenced by path.
 	# Outside the editor (or before import), fall back to an embedded texture so the
 	# rewrite still works — mainly for headless testing.
-	var atlas_tex := load(atlas_path) as Texture2D
-	if atlas_tex == null:
-		atlas_tex = ImageTexture.create_from_image(p.atlas)
+	var page_textures: Array[Texture2D] = []
+	for pg in atlas_paths.size():
+		var tex := load(atlas_paths[pg]) as Texture2D
+		if tex == null:
+			tex = ImageTexture.create_from_image(p.atlases[pg])
+		page_textures.append(tex)
 
 	for e in p.entries:
 		if e.has("passthrough"):
 			continue
 		var at := AtlasTexture.new()
-		at.atlas = atlas_tex
+		at.atlas = page_textures[e.page]
 		at.region = Rect2(e.region)
 		at.margin = Rect2(e.margin)
 		at.filter_clip = true
 		sf.set_frame(e.anim, e.idx, at, e.duration)
 
-	err = ResourceSaver.save(sf, sf_path)
-	if err != OK:
-		return {ok = false, reason = "ResourceSaver.save failed (%d)" % err}
+	var save_err := ResourceSaver.save(sf, sf_path)
+	if save_err != OK:
+		return {ok = false, reason = "ResourceSaver.save failed (%d)" % save_err}
 
 	var src_mb: float = p.src_px * 4.0 / 1048576.0
 	var packed_mb: float = p.packed_px * 4.0 / 1048576.0
@@ -143,7 +166,8 @@ func trim_file(sf_path: String) -> Dictionary:
 		reason = "",
 		src_mb = src_mb,
 		packed_mb = packed_mb,
-		atlas_path = atlas_path,
+		atlas_paths = atlas_paths,
+		pages = atlas_paths.size(),
 		frames = p.entries.size(),
 	}
 
@@ -189,36 +213,43 @@ func _intern_cell(crop: Image, frame: Vector2i, dedup: Dictionary, cells: Array)
 	if used.size.x <= 0 or used.size.y <= 0:  # fully transparent
 		cells.append(
 			{crop = Image.create(1, 1, false, Image.FORMAT_RGBA8), trim = Vector2i.ZERO,
-			frame = frame, gut = 0, pos = Vector2i.ZERO}
+			frame = frame, gut = 0, pos = Vector2i.ZERO, page = 0}
 		)
 	else:
 		cells.append(
 			{crop = crop.get_region(used), trim = used.position, frame = frame, gut = gutter,
-			pos = Vector2i.ZERO}
+			pos = Vector2i.ZERO, page = 0}
 		)
 	return ci
 
 
-func _shelf_pack(cells: Array) -> Vector2i:
+## Shelf-pack cells, spilling to extra pages past MAX_DIM. Sets cell.pos + cell.page;
+## returns the page count.
+func _shelf_pack(cells: Array) -> int:
 	var heights := []
 	for c in cells:
 		heights.append(c.crop.get_height() + 2 * c.gut)
 	var order := range(cells.size())
 	order.sort_custom(func(a, b): return heights[a] > heights[b])
+	var page := 0
 	var x := 0
 	var y := 0
 	var shelf_h := 0
-	var w_used := 0
 	for i in order:
 		var c = cells[i]
 		var pw: int = c.crop.get_width() + 2 * c.gut
 		var ph: int = c.crop.get_height() + 2 * c.gut
-		if x + pw > MAX_DIM:
+		if x + pw > max_dim:  # next shelf
 			x = 0
 			y += shelf_h
 			shelf_h = 0
+		if y + ph > max_dim:  # doesn't fit this page -> start a new page
+			page += 1
+			x = 0
+			y = 0
+			shelf_h = 0
 		c.pos = Vector2i(x, y)
+		c.page = page
 		x += pw
 		shelf_h = max(shelf_h, ph)
-		w_used = max(w_used, x)
-	return Vector2i(w_used, y + shelf_h)
+	return page + 1

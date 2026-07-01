@@ -85,6 +85,8 @@ pixel-identical (`test_trimmer.gd`, `test_trim_file.gd`).
   Godot re-imports the trimmed atlas with your project's normal texture settings.
 - The savings are in **VRAM / runtime memory**. On-disk size changes little (PNG
   already compressed the empty space).
+- Very large frame sets spill to extra atlas pages (`_trimmed_atlas_2.png`, …) so no
+  single page exceeds the GPU limit (`max_dim`, default 8192).
 
 ## License
 
