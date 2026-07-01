@@ -8,10 +8,9 @@ partly fills.
 
 Typical result: **50–90% less VRAM per animation, with zero visual change.**
 
-> ⚠️ **AI-generated.** This plugin was written **entirely by an AI** (Anthropic's
-> Claude). It ships with automated tests that verify the result is lossless
+> ⚠️ **AI-generated.** This plugin was written **entirely by AI**. It ships with automated tests that verify the result is lossless
 > (pixel-identical, including across multiple atlas pages), and it was used to cut a
-> real shipping game's character/monster texture memory by ~80% — so it has produced
+> game's character/monster texture memory by ~80% — so it has produced
 > good results. But it has **not had broad human review**. Treat it like any
 > third-party tool: **run it on a copy of your assets, keep your originals in version
 > control, and review the code before relying on it in production.**
